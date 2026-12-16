@@ -129,10 +129,13 @@ jobs:
               })
             }
             if (${{ inputs.build_windows }}) {
+              // Windows WiX (.msi) only accepts numeric pre-release identifiers (no "-rc.1"),
+              // so pre-releases build NSIS (.exe + .exe.sig) only; stable releases build both.
+              const isNonNumericPrerelease = /-[^0-9]/.test(version) || /-\d+\./.test(version)
               targets.push({
                 platform: 'windows-latest',
                 os_label: 'Windows x64',
-                args: '',
+                args: isNonNumericPrerelease ? '--bundles nsis' : '',
                 rust_targets: ''
               })
             }
@@ -288,33 +291,49 @@ jobs:
             }
           "
 
-      - name: Enable adaptive macOS AppIcon.icon when supported by Xcode
+      - name: Compile adaptive macOS AppIcon.icon (Assets.car) when supported by Xcode
         if: startsWith(matrix.platform, 'macos-')
         shell: bash
         run: |
-          TMP_OUT=$(mktemp -d)
-          if [ -d "app/src-tauri/icons/AppIcon.icon" ] && \
-             xcrun actool "app/src-tauri/icons/AppIcon.icon" \
-               --compile "$TMP_OUT" \
-               --platform macosx \
-               --minimum-deployment-target 12.0 \
-               --app-icon AppIcon \
-               --include-all-app-icons \
-               --enable-on-demand-resources NO </dev/null >/dev/null 2>&1; then
-            node -e "
-              const fs = require('node:fs');
-              const p = 'app/src-tauri/tauri.conf.json';
-              const conf = JSON.parse(fs.readFileSync(p, 'utf8'));
-              if (!conf.bundle.icon.includes('icons/AppIcon.icon')) {
-                conf.bundle.icon.push('icons/AppIcon.icon');
+          if [ -d "app/src-tauri/icons/AppIcon.icon" ]; then
+            mkdir -p app/src-tauri/resources
+            if xcrun actool "app/src-tauri/icons/AppIcon.icon" \
+              --compile "app/src-tauri/resources" \
+              --platform macosx \
+              --minimum-deployment-target 12.0 \
+              --app-icon AppIcon \
+              --include-all-app-icons \
+              --enable-on-demand-resources NO \
+              --output-partial-info-plist /tmp/assetcatalog_generated_info.plist </dev/null && \
+              [ -f "app/src-tauri/resources/Assets.car" ]; then
+              node -e "
+                const fs = require('node:fs');
+                const p = 'app/src-tauri/tauri.conf.json';
+                const conf = JSON.parse(fs.readFileSync(p, 'utf8'));
+                conf.bundle = conf.bundle || {};
+                conf.bundle.macOS = conf.bundle.macOS || {};
+                conf.bundle.macOS.files = {
+                  ...(conf.bundle.macOS.files || {}),
+                  'Resources/Assets.car': 'resources/Assets.car'
+                };
                 fs.writeFileSync(p, JSON.stringify(conf, null, 2) + '\n');
-              }
-            "
-            echo "Enabled adaptive icons/AppIcon.icon (Light/Dark Assets.car) for macOS bundle."
-          else
-            echo "::warning::Xcode actool could not compile AppIcon.icon on this runner; falling back to icon.icns."
+              "
+              cat <<'EOF' > app/src-tauri/Info.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleIconName</key>
+            <string>AppIcon</string>
+          </dict>
+          </plist>
+          EOF
+              echo "Compiled and wired adaptive Assets.car + CFBundleIconName=AppIcon for macOS bundle."
+            else
+              rm -rf app/src-tauri/resources/Assets.car
+              echo "::warning::Xcode actool could not compile AppIcon.icon on this runner; falling back to icon.icns."
+            fi
           fi
-          rm -rf "$TMP_OUT"
 
       - name: Install frontend dependencies
         working-directory: app
