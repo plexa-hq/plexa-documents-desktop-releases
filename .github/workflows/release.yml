@@ -19,13 +19,13 @@ on:
         default: false
         type: boolean
       macos_runner:
-        description: 'macOS runner (Intel avoids arm64 queue delays; still builds universal Apple Silicon + Intel)'
+        description: 'macOS runner (macos-26-intel includes Xcode 26 for adaptive Light/Dark icon & avoids arm64 queue)'
         required: true
-        default: 'macos-15-intel'
+        default: 'macos-26-intel'
         type: choice
         options:
-          - macos-15-intel
           - macos-26-intel
+          - macos-15-intel
           - macos-15
           - macos-latest
       build_macos:
@@ -60,7 +60,7 @@ jobs:
 
     steps:
       - name: Setup Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
 
@@ -82,7 +82,7 @@ jobs:
 
       - name: Resolve version, commit, and target matrix
         id: meta
-        uses: actions/github-script@v7
+        uses: actions/github-script@v8
         with:
           script: |
             const { execFileSync } = require('node:child_process')
@@ -114,8 +114,8 @@ jobs:
               }
             }
 
-            if (!/^\d+\.\d+\.\d+$/.test(version)) {
-              core.setFailed(`Invalid semver version: "${version}". Expected x.y.z (e.g. 1.0.1).`)
+            if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version)) {
+              core.setFailed(`Invalid semver version: "${version}". Expected x.y.z (e.g. 1.0.3 or 1.1.0-beta.1).`)
               return
             }
 
@@ -167,7 +167,7 @@ jobs:
           cat release-notes.md
 
       - name: Share synced release-notes.ts with build jobs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: release-notes-ts
           path: app/src/utils/release-notes.ts
@@ -175,7 +175,7 @@ jobs:
 
       - name: Create or reuse draft GitHub Release
         id: create_release
-        uses: actions/github-script@v7
+        uses: actions/github-script@v8
         with:
           script: |
             const { readFileSync } = require('node:fs')
@@ -246,7 +246,7 @@ jobs:
           git -C app checkout --detach "$COMMIT_SHA"
 
       - name: Apply synced What's New release notes
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: release-notes-ts
           path: app/src/utils
@@ -258,7 +258,7 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
       - name: Setup Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -288,6 +288,34 @@ jobs:
             }
           "
 
+      - name: Enable adaptive macOS AppIcon.icon when supported by Xcode
+        if: startsWith(matrix.platform, 'macos-')
+        shell: bash
+        run: |
+          TMP_OUT=$(mktemp -d)
+          if [ -d "app/src-tauri/icons/AppIcon.icon" ] && \
+             xcrun actool "app/src-tauri/icons/AppIcon.icon" \
+               --compile "$TMP_OUT" \
+               --platform macosx \
+               --minimum-deployment-target 12.0 \
+               --app-icon AppIcon \
+               --include-all-app-icons \
+               --enable-on-demand-resources NO </dev/null >/dev/null 2>&1; then
+            node -e "
+              const fs = require('node:fs');
+              const p = 'app/src-tauri/tauri.conf.json';
+              const conf = JSON.parse(fs.readFileSync(p, 'utf8'));
+              if (!conf.bundle.icon.includes('icons/AppIcon.icon')) {
+                conf.bundle.icon.push('icons/AppIcon.icon');
+                fs.writeFileSync(p, JSON.stringify(conf, null, 2) + '\n');
+              }
+            "
+            echo "Enabled adaptive icons/AppIcon.icon (Light/Dark Assets.car) for macOS bundle."
+          else
+            echo "::warning::Xcode actool could not compile AppIcon.icon on this runner; falling back to icon.icns."
+          fi
+          rm -rf "$TMP_OUT"
+
       - name: Install frontend dependencies
         working-directory: app
         run: npm ci
@@ -316,24 +344,146 @@ jobs:
         with:
           projectPath: app
           releaseId: ${{ needs.prepare.outputs.release_id }}
-          includeUpdaterJson: true
-          updaterJsonPreferNsis: true
+          # Disabled in parallel matrix jobs to prevent concurrent overwrite races;
+          # latest.json is assembled once atomically in the publish job below.
+          includeUpdaterJson: false
           args: ${{ matrix.args }}
 
   publish:
-    name: Publish GitHub Release
+    name: Assemble latest.json & Publish Release
     needs: [prepare, build]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
-      - name: Publish draft release
-        uses: actions/github-script@v7
+      - name: Build latest.json from signed assets and publish release
+        uses: actions/github-script@v8
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           script: |
+            const owner = context.repo.owner
+            const repo = context.repo.repo
+            const releaseId = Number('${{ needs.prepare.outputs.release_id }}')
+            const version = '${{ needs.prepare.outputs.version }}'
+            const tagName = '${{ needs.prepare.outputs.tag_name }}'
+
+            const { data: release } = await github.rest.repos.getRelease({
+              owner,
+              repo,
+              release_id: releaseId
+            })
+
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
+              owner,
+              repo,
+              release_id: releaseId,
+              per_page: 100
+            })
+
+            const byName = new Map(assets.map((asset) => [asset.name, asset]))
+
+            async function downloadAssetText(asset) {
+              const response = await fetch(asset.url, {
+                headers: {
+                  Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+                  Accept: 'application/octet-stream',
+                  'User-Agent': 'plexa-documents-release-publisher'
+                }
+              })
+              if (!response.ok) {
+                throw new Error(`Failed to download ${asset.name}: HTTP ${response.status}`)
+              }
+              return (await response.text()).trim()
+            }
+
+            const platforms = {}
+            const existingLatest = byName.get('latest.json')
+            if (existingLatest) {
+              try {
+                const parsed = JSON.parse(await downloadAssetText(existingLatest))
+                if (parsed && typeof parsed.platforms === 'object' && parsed.platforms !== null) {
+                  Object.assign(platforms, parsed.platforms)
+                }
+              } catch (err) {
+                core.warning(`Could not parse existing latest.json, rebuilding fresh: ${err.message}`)
+              }
+            }
+
+            for (const asset of assets) {
+              if (!asset.name.endsWith('.sig')) continue
+              const baseName = asset.name.slice(0, -4)
+              const baseAsset = byName.get(baseName)
+              if (!baseAsset) continue
+
+              const signature = await downloadAssetText(asset)
+              const url = `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tagName)}/${encodeURIComponent(baseAsset.name)}`
+              const entry = { signature, url }
+
+              if (baseName.endsWith('.app.tar.gz')) {
+                if (baseName.includes('_aarch64.app.tar.gz')) {
+                  platforms['darwin-aarch64'] = entry
+                  platforms['darwin-aarch64-app'] = entry
+                } else if (baseName.includes('_x64.app.tar.gz')) {
+                  platforms['darwin-x86_64'] = entry
+                  platforms['darwin-x86_64-app'] = entry
+                } else {
+                  platforms['darwin-aarch64'] = entry
+                  platforms['darwin-x86_64'] = entry
+                  platforms['darwin-aarch64-app'] = entry
+                  platforms['darwin-x86_64-app'] = entry
+                }
+              } else if (baseName.endsWith('-setup.exe')) {
+                platforms['windows-x86_64'] = entry
+                platforms['windows-x86_64-nsis'] = entry
+              } else if (baseName.endsWith('.msi')) {
+                platforms['windows-x86_64-msi'] = entry
+                if (!platforms['windows-x86_64']) platforms['windows-x86_64'] = entry
+              } else if (baseName.endsWith('.AppImage')) {
+                platforms['linux-x86_64'] = entry
+                platforms['linux-x86_64-appimage'] = entry
+              } else if (baseName.endsWith('.deb')) {
+                platforms['linux-x86_64-deb'] = entry
+              } else if (baseName.endsWith('.rpm')) {
+                platforms['linux-x86_64-rpm'] = entry
+              }
+            }
+
+            if (Object.keys(platforms).length === 0) {
+              core.setFailed('No signed updater assets (.sig) found on draft release — aborting publish.')
+              return
+            }
+
+            const manifest = {
+              version,
+              notes: (release.body || '').trim(),
+              pub_date: new Date().toISOString(),
+              platforms
+            }
+
+            if (existingLatest) {
+              await github.rest.repos.deleteReleaseAsset({
+                owner,
+                repo,
+                asset_id: existingLatest.id
+              })
+            }
+
+            await github.rest.repos.uploadReleaseAsset({
+              owner,
+              repo,
+              release_id: releaseId,
+              name: 'latest.json',
+              headers: { 'content-type': 'application/json' },
+              data: JSON.stringify(manifest, null, 2) + '\n'
+            })
+
             await github.rest.repos.updateRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              release_id: Number('${{ needs.prepare.outputs.release_id }}'),
+              owner,
+              repo,
+              release_id: releaseId,
               draft: false,
               prerelease: ${{ inputs.prerelease }}
             })
-            core.info('Published release ${{ needs.prepare.outputs.tag_name }}')
+
+            core.info(`Published ${tagName} with latest.json platforms: ${Object.keys(platforms).join(', ')}`)
