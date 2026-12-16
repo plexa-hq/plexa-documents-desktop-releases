@@ -487,3 +487,97 @@ jobs:
             })
 
             core.info(`Published ${tagName} with latest.json platforms: ${Object.keys(platforms).join(', ')}`)
+
+            // Also update the rolling "qa-channel" pre-release feed so QA testers on
+            // the QA update channel receive -rc.1 -> -rc.2 -> final updates automatically
+            // without ever affecting Stable users (GitHub /releases/latest ignores prereleases).
+            function compareSemverFull(a, b) {
+              const parse = (v) => {
+                const [corePart, prePart = ''] = String(v).trim().replace(/^v/, '').split('-', 2)
+                const nums = corePart.split('.').map(Number)
+                const pre = prePart ? prePart.split('.') : []
+                return { nums, pre }
+              }
+              const left = parse(a)
+              const right = parse(b)
+              for (let i = 0; i < 3; i += 1) {
+                if ((left.nums[i] || 0) !== (right.nums[i] || 0)) {
+                  return (left.nums[i] || 0) - (right.nums[i] || 0)
+                }
+              }
+              if (left.pre.length === 0 && right.pre.length === 0) return 0
+              if (left.pre.length === 0) return 1
+              if (right.pre.length === 0) return -1
+              const len = Math.max(left.pre.length, right.pre.length)
+              for (let i = 0; i < len; i += 1) {
+                if (left.pre[i] === undefined) return -1
+                if (right.pre[i] === undefined) return 1
+                const lNum = /^\d+$/.test(left.pre[i]) ? Number(left.pre[i]) : null
+                const rNum = /^\d+$/.test(right.pre[i]) ? Number(right.pre[i]) : null
+                if (lNum !== null && rNum !== null && lNum !== rNum) return lNum - rNum
+                if (left.pre[i] !== right.pre[i]) return left.pre[i] < right.pre[i] ? -1 : 1
+              }
+              return 0
+            }
+
+            const qaTag = 'qa-channel'
+            let qaRelease = null
+            try {
+              const res = await github.rest.repos.getReleaseByTag({ owner, repo, tag: qaTag })
+              qaRelease = res.data
+            } catch (err) {
+              if (err.status !== 404) throw err
+            }
+
+            if (!qaRelease) {
+              const res = await github.rest.repos.createRelease({
+                owner,
+                repo,
+                tag_name: qaTag,
+                name: 'QA / Pre-release Update Channel',
+                body: 'Rolling updater manifest for QA testers (includes `-rc` / `-beta` pre-releases and latest stable builds).',
+                draft: false,
+                prerelease: true
+              })
+              qaRelease = res.data
+            }
+
+            const qaAssets = await github.paginate(github.rest.repos.listReleaseAssets, {
+              owner,
+              repo,
+              release_id: qaRelease.id,
+              per_page: 50
+            })
+            const qaLatestAsset = qaAssets.find((asset) => asset.name === 'latest.json')
+
+            let shouldUpdateQa = true
+            if (qaLatestAsset) {
+              try {
+                const currentQa = JSON.parse(await downloadAssetText(qaLatestAsset))
+                if (currentQa?.version && compareSemverFull(version, currentQa.version) < 0) {
+                  shouldUpdateQa = false
+                  core.info(`Keeping qa-channel on newer version v${currentQa.version} (skipping older v${version}).`)
+                }
+              } catch {
+                // Rebuild if unreadable.
+              }
+            }
+
+            if (shouldUpdateQa) {
+              if (qaLatestAsset) {
+                await github.rest.repos.deleteReleaseAsset({
+                  owner,
+                  repo,
+                  asset_id: qaLatestAsset.id
+                })
+              }
+              await github.rest.repos.uploadReleaseAsset({
+                owner,
+                repo,
+                release_id: qaRelease.id,
+                name: 'latest.json',
+                headers: { 'content-type': 'application/json' },
+                data: JSON.stringify(manifest, null, 2) + '\n'
+              })
+              core.info(`Updated rolling qa-channel/latest.json to v${version}`)
+            }
