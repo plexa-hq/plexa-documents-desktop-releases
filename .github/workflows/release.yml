@@ -251,6 +251,16 @@ jobs:
           VITE_APP_API_URL: ${{ vars.VITE_APP_API_URL }}
           VITE_APP_WEB_URL: ${{ vars.VITE_APP_WEB_URL }}
           VITE_RECAPTCHA_SITE_KEY: ${{ vars.VITE_RECAPTCHA_SITE_KEY }}
+          VITE_DEFAULT_ENV: ${{ vars.VITE_DEFAULT_ENV }}
+          VITE_STAGING_API_URL: ${{ vars.VITE_STAGING_API_URL }}
+          VITE_STAGING_WEB_URL: ${{ vars.VITE_STAGING_WEB_URL }}
+          VITE_STAGING_RECAPTCHA_SITE_KEY: ${{ vars.VITE_STAGING_RECAPTCHA_SITE_KEY }}
+          VITE_AUTEST_API_URL: ${{ vars.VITE_AUTEST_API_URL }}
+          VITE_AUTEST_WEB_URL: ${{ vars.VITE_AUTEST_WEB_URL }}
+          VITE_AUTEST_RECAPTCHA_SITE_KEY: ${{ vars.VITE_AUTEST_RECAPTCHA_SITE_KEY }}
+          VITE_AUPROD_API_URL: ${{ vars.VITE_AUPROD_API_URL }}
+          VITE_AUPROD_WEB_URL: ${{ vars.VITE_AUPROD_WEB_URL }}
+          VITE_AUPROD_RECAPTCHA_SITE_KEY: ${{ vars.VITE_AUPROD_RECAPTCHA_SITE_KEY }}
           BUILD_NUMBER: ${{ github.run_number }}
           APP_COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
         with:
